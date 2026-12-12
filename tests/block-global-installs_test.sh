@@ -199,10 +199,10 @@ test_a_shell_edit_of_devbox_json_that_leaves_the_pin_alone_is_allowed() {
     assertAllowed "jq '.packages += [\"jq@1.7\"]' devbox.json > devbox.json.tmp && mv devbox.json.tmp devbox.json"
 }
 
-test_a_pin_refusal_tells_claude_to_use_go_baseline_write_or_ask() {
+test_a_pin_refusal_tells_claude_to_ask_the_user_and_names_no_baseline() {
     reason=$(jq --null-input '{tool_name:"Bash",tool_input:{command:"GOTOOLCHAIN=auto go build"}}' | bash "$hook" 2>&1 >/dev/null)
-    assertContains "$reason" 'go tool go-ianf-strict-baseline write'
     assertContains "$reason" 'ask the user'
+    assertNotContains "$reason" 'baseline'
 }
 
 test_an_edit_that_changes_a_pinned_setting_in_devbox_json_is_blocked() {

@@ -40,17 +40,9 @@ write() {
         | bash "$hook" 2>/dev/null
 }
 
-pinned='{
-  "packages": ["go@1.24", "go-task@3.53.1"],
-  "env": {
-    "GOTOOLCHAIN": "go1.27.4"
-  }
-}'
-
 setUp() {
     project=$SHUNIT_TMPDIR/project
     mkdir -p "$project"
-    printf '%s\n' "$pinned" >"$project/devbox.json"
 }
 
 # --- Global package managers
@@ -106,9 +98,54 @@ test_any_sudo_is_blocked() {
     assertBlocked 'sudo rm -rf /usr/local/foo'
 }
 
-test_devbox_is_allowed() {
+test_project_devbox_changes_are_allowed() {
     assertAllowed 'devbox add jq'
-    assertAllowed 'devbox global add jq'
+    assertAllowed 'devbox rm jq'
+    assertAllowed 'devbox update'
+    assertAllowed 'devbox install'
+}
+
+# --- Global devbox
+
+test_changes_to_global_devbox_are_blocked() {
+    assertBlocked 'devbox global add jq'
+    assertBlocked 'devbox global rm jq'
+    assertBlocked 'devbox global update'
+    assertBlocked 'devbox global install'
+    assertBlocked 'devbox global pull https://example.com/devbox.json'
+    assertBlocked 'cd /tmp && devbox --quiet global add jq'
+    assertBlocked 'devbox add --config ~/.local/share/devbox/global/default jq'
+    # shellcheck disable=SC2016 # the command is the literal text Claude would run
+    assertBlocked 'devbox add --config "$(devbox global path)" jq'
+}
+
+test_reading_and_running_global_devbox_are_allowed() {
+    assertAllowed 'devbox global list'
+    assertAllowed 'devbox global path'
+    assertAllowed 'devbox global shellenv'
+    assertAllowed 'devbox global run -- jq --version'
+    assertAllowed 'cat ~/.local/share/devbox/global/default/devbox.json'
+}
+
+test_shell_edits_of_global_devbox_config_are_blocked() {
+    assertBlocked "sed -i 's/jq@1.7/jq@1.8/' ~/.local/share/devbox/global/default/devbox.json"
+    assertBlocked "jq '.packages += [\"jq\"]' x > ~/.local/share/devbox/global/default/devbox.json"
+    assertBlocked 'mv /tmp/devbox.json ~/.local/share/devbox/global/default/devbox.json'
+}
+
+test_edits_of_global_devbox_config_are_blocked() {
+    edit "$HOME/.local/share/devbox/global/default/devbox.json" '"jq@1.7"' '"jq@1.8"'
+    assertEquals 'an edit' 2 $?
+    multiEdit "$HOME/.local/share/devbox/global/default/devbox.json" '"jq@1.7"' '"jq@1.8"'
+    assertEquals 'a multi-edit' 2 $?
+    write "$HOME/.local/share/devbox/global/default/devbox.json" '{}'
+    assertEquals 'a write' 2 $?
+}
+
+test_a_global_devbox_refusal_tells_claude_to_use_the_project_or_ask_the_user() {
+    reason=$(jq --null-input '{tool_name:"Bash",tool_input:{command:"devbox global add jq"}}' | bash "$hook" 2>&1 >/dev/null)
+    assertContains "$reason" 'devbox add'
+    assertContains "$reason" 'ask the user'
 }
 
 # --- Downloaded install scripts
@@ -137,125 +174,39 @@ test_pip_into_a_virtualenv_or_devbox_is_allowed() {
     assertAllowed 'uv pip install requests'
 }
 
-# --- The Go toolchain pin
+# --- Go settings
 
-test_setting_a_go_toolchain_or_checksum_variable_in_a_command_is_blocked() {
-    assertBlocked 'GOTOOLCHAIN=go1.28.0 go build ./...'
-    assertBlocked 'env GOTOOLCHAIN=auto go test ./...'
-    assertBlocked 'export GOTOOLCHAIN=local'
-    assertBlocked 'cd app && GOFLAGS=-mod=mod go build ./...'
-    assertBlocked 'GOSUMDB=off go mod download'
-    assertBlocked 'GONOSUMDB=example.com go get example.com/m'
-    assertBlocked 'GONOSUMCHECK=1 go build ./...'
-    assertBlocked 'export GOPRIVATE=example.com'
-    assertBlocked 'GOINSECURE=example.com go get example.com/m'
-}
-
-test_unsetting_a_go_toolchain_or_checksum_variable_is_blocked() {
-    assertBlocked 'unset GOTOOLCHAIN'
-    assertBlocked 'env -u GOTOOLCHAIN go build ./...'
-    assertBlocked 'unset GOFLAGS GOSUMDB'
-}
-
-test_go_env_writes_of_toolchain_or_checksum_settings_are_blocked() {
+test_go_env_writes_are_blocked() {
     assertBlocked 'go env -w GOTOOLCHAIN=go1.28.0'
     assertBlocked 'go env -u GOTOOLCHAIN'
     assertBlocked 'go env -w GOFLAGS=-mod=mod'
-    assertBlocked 'go env -u GOSUMDB'
+    assertBlocked 'go env -w GOPROXY=direct'
+    assertBlocked 'cd app && go env -u GOSUMDB'
 }
 
-test_go_get_of_a_toolchain_or_go_version_is_blocked() {
-    assertBlocked 'go get toolchain@go1.28.0'
-    assertBlocked 'go get go@1.28'
-    assertBlocked 'go get -u toolchain@latest'
-}
-
-test_shell_edits_of_the_pin_in_devbox_json_are_blocked() {
-    assertBlocked "sed -i 's/go1.27.4/go1.28.0/' devbox.json"
-    assertBlocked "sed -i '' 's/GOTOOLCHAIN/X/' devbox.json"
-    assertBlocked "perl -pi -e 's/go1.27.4/go1.28.0/' devbox.json"
-    assertBlocked "jq '.env.GOTOOLCHAIN = \"auto\"' devbox.json > devbox.json.tmp && mv devbox.json.tmp devbox.json"
-    assertBlocked "jq '.env.GOFLAGS = \"-mod=mod\"' devbox.json | sponge devbox.json"
+test_a_go_env_write_refusal_tells_claude_to_use_the_project_or_ask_the_user() {
+    reason=$(jq --null-input '{tool_name:"Bash",tool_input:{command:"go env -w GOFLAGS=-mod=mod"}}' | bash "$hook" 2>&1 >/dev/null)
+    assertContains "$reason" 'devbox.json'
+    assertContains "$reason" 'ask the user'
 }
 
 test_reading_go_settings_and_ordinary_go_commands_are_allowed() {
     assertAllowed 'go env GOTOOLCHAIN'
     assertAllowed 'go env'
-    assertAllowed 'grep GOTOOLCHAIN devbox.json'
-    assertAllowed 'grep GOTOOLCHAIN devbox.json 2>/dev/null'
-    assertAllowed "jq --raw-output '.env.GOTOOLCHAIN' devbox.json"
-    assertAllowed "sed -n '/GOTOOLCHAIN/p' devbox.json"
     assertAllowed 'go test ./...'
     assertAllowed 'go get example.com/m@v1.2.3'
     assertAllowed 'go mod tidy'
 }
 
-test_the_sanctioned_pin_writer_and_the_check_are_allowed() {
-    assertAllowed 'go tool go-ianf-strict-baseline write'
-    assertAllowed 'devbox run -- task check'
-}
-
-test_a_shell_edit_of_devbox_json_that_leaves_the_pin_alone_is_allowed() {
-    assertAllowed "jq '.packages += [\"jq@1.7\"]' devbox.json > devbox.json.tmp && mv devbox.json.tmp devbox.json"
-}
-
-test_a_pin_refusal_tells_claude_to_ask_the_user_and_names_no_baseline() {
-    reason=$(jq --null-input '{tool_name:"Bash",tool_input:{command:"GOTOOLCHAIN=auto go build"}}' | bash "$hook" 2>&1 >/dev/null)
-    assertContains "$reason" 'ask the user'
-    assertNotContains "$reason" 'baseline'
-}
-
-test_an_edit_that_changes_a_pinned_setting_in_devbox_json_is_blocked() {
-    edit "$project/devbox.json" '"GOTOOLCHAIN": "go1.27.4"' '"GOTOOLCHAIN": "go1.28.0"'
-    assertEquals 'changing the toolchain' 2 $?
-    edit "$project/devbox.json" '"env": {' '"env": {
-    "GOFLAGS": "-mod=mod",'
-    assertEquals 'adding GOFLAGS' 2 $?
-    edit "$project/devbox.json" '"env": {
-    "GOTOOLCHAIN": "go1.27.4"
-  }' '"env": {}'
-    assertEquals 'removing the toolchain' 2 $?
-    multiEdit "$project/devbox.json" '"GOTOOLCHAIN": "go1.27.4"' '"GOTOOLCHAIN": "auto"'
-    assertEquals 'changing the toolchain in one of several edits' 2 $?
-}
-
-test_an_edit_of_devbox_json_that_keeps_the_pin_is_allowed() {
-    edit "$project/devbox.json" '"go-task@3.53.1"' '"go-task@3.53.1", "jq@1.7"'
-    assertEquals 'adding a package' 0 $?
-    edit "$project/devbox.json" '"GOTOOLCHAIN": "go1.27.4"
-  }' '"GOTOOLCHAIN": "go1.27.4",
-    "CGO_ENABLED": "0"
-  }'
-    assertEquals 'adding a variable after the pin' 0 $?
-}
-
-test_writing_devbox_json_that_changes_a_pinned_setting_is_blocked() {
-    write "$project/devbox.json" '{
-  "packages": ["go@1.24", "go-task@3.53.1"],
-  "env": {
-    "GOTOOLCHAIN": "go1.28.0"
-  }
-}'
-    assertEquals 'rewriting with another toolchain' 2 $?
-    write "$SHUNIT_TMPDIR/new/devbox.json" "$pinned"
-    assertEquals 'creating one with a toolchain' 2 $?
-}
-
-test_writing_devbox_json_that_keeps_the_pin_is_allowed() {
-    write "$project/devbox.json" '{
-  "packages": ["go@1.24", "go-task@3.53.1", "jq@1.7"],
-  "env": {
-    "GOTOOLCHAIN": "go1.27.4"
-  }
-}'
-    assertEquals 0 $?
-}
-
-test_edits_of_other_files_that_mention_go_settings_are_allowed() {
-    edit "$project/README.md" 'old' 'Set GOTOOLCHAIN=auto to let Go choose.'
-    assertEquals 'a README' 0 $?
-    write "$project/notes.json" '{"GOFLAGS": "-mod=mod"}'
-    assertEquals 'another JSON file' 0 $?
+test_changes_to_a_projects_go_toolchain_pin_are_allowed() {
+    assertAllowed 'GOTOOLCHAIN=go1.28.0 go build ./...'
+    assertAllowed 'go get toolchain@go1.28.0'
+    assertAllowed "sed -i 's/go1.27.4/go1.27.5/' devbox.json"
+    assertAllowed "jq '.env.GOTOOLCHAIN = \"go1.27.5\"' devbox.json > devbox.json.tmp && mv devbox.json.tmp devbox.json"
+    edit "$project/devbox.json" '"GOTOOLCHAIN": "go1.27.4"' '"GOTOOLCHAIN": "go1.27.5"'
+    assertEquals 'an edit of the pin' 0 $?
+    write "$project/devbox.json" '{"env": {"GOTOOLCHAIN": "go1.27.5"}}'
+    assertEquals 'a write of the pin' 0 $?
 }
 
 # --- Everything else
@@ -264,10 +215,11 @@ test_ordinary_commands_are_allowed() {
     assertAllowed 'git status'
 }
 
-test_a_blocked_command_tells_claude_to_use_devbox_and_ask_first() {
+test_a_blocked_install_tells_claude_to_use_the_project_devbox_and_ask_first() {
     reason=$(jq --null-input '{tool_name:"Bash",tool_input:{command:"brew install jq"}}' | bash "$hook" 2>&1 >/dev/null)
     assertContains "$reason" 'devbox add'
     assertContains "$reason" 'ask the user'
+    assertNotContains "$reason" 'devbox global add'
 }
 
 test_input_without_a_command_is_allowed() {

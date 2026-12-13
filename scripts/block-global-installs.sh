@@ -1,48 +1,36 @@
 #!/bin/bash
-# PreToolUse hook for Bash, Edit, Write and MultiEdit. It blocks commands that install software
-# globally on this machine: tools belong in a project's devbox.json (devbox add) or global devbox
-# (devbox global add). It also blocks changes to the Go toolchain pin, and to the checksum and
-# flag settings beside it, in a Go project's devbox.json: a command that
-# sets or unsets them, go env -w/-u, go get toolchain@/go@, and edits of devbox.json that change them.
+# PreToolUse hook for Bash, Edit, Write and MultiEdit. It blocks changes Claude would make to the
+# software or settings the whole machine or user account shares: global package managers,
+# downloaded install scripts, sudo, global devbox (devbox global add/rm/update/install/pull, and
+# edits of its config), and go env -w/-u, which writes Go's settings for every project of the user.
+# A project's own devbox.json, its Go toolchain pin included, is the project's and passes.
 # Exit 2 blocks the tool call and shows stderr to Claude. Without jq it can't read the
 # call, so it lets it through with a visible error (exit 1) rather than block every call.
 
 jq=$(command -v jq || echo /usr/bin/jq)
 if [ ! -x "$jq" ]; then
-    echo "block-global-installs: jq not found, so global installs and the Go toolchain pin are not being checked" >&2
+    echo "block-global-installs: jq not found, so global installs are not being checked" >&2
     exit 1
 fi
 
 input=$(cat)
 field() { printf '%s' "$input" | "$jq" --raw-output "$1"; }
 
-# The settings a Go project pins in devbox.json, as a whole word.
-PIN_VAR='(^|[^[:alnum:]_])(GOTOOLCHAIN|GOSUMDB|GONOSUMDB|GONOSUMCHECK|GOPRIVATE|GOINSECURE|GOFLAGS)([^[:alnum:]_]|$)'
+# Global devbox keeps its config under .../devbox/global/<name>/.
+GLOBAL_DEVBOX='/devbox/global/'
 
-block_pin() {
-    echo "Blocked: $1 would change or override the Go toolchain pin or the checksum and flag settings beside it. The Go toolchain is pinned in the project's devbox.json: ask the user." >&2
+block_global_devbox() {
+    echo "Blocked: $1 would change global devbox, which every project and shell on this machine shares. Use the project's devbox.json (devbox add <pkg>) instead, or ask the user to change global devbox themselves." >&2
     exit 2
-}
-
-# pin_lines text: the lines of text that set a pinned setting, trimmed and without a trailing comma.
-pin_lines() {
-    printf '%s\n' "$1" | grep --extended-regexp "$PIN_VAR" \
-        | sed -E 's/^[[:space:]]+//; s/[[:space:]]*,?[[:space:]]*$//' | sort
 }
 
 tool=$(field '.tool_name // empty')
 case $tool in
     Edit | MultiEdit | Write)
         file=$(field '.tool_input.file_path // empty')
-        [ "$(basename -- "$file")" = devbox.json ] || exit 0
-        if [ "$tool" = Write ]; then
-            before=$(cat -- "$file" 2>/dev/null)
-            after=$(field '.tool_input.content // empty')
-        else
-            before=$(field '[.tool_input.old_string // empty, (.tool_input.edits // [])[].old_string] | join("\n")')
-            after=$(field '[.tool_input.new_string // empty, (.tool_input.edits // [])[].new_string] | join("\n")')
-        fi
-        [ "$(pin_lines "$before")" = "$(pin_lines "$after")" ] || block_pin "this edit of devbox.json"
+        case $file in
+            *"$GLOBAL_DEVBOX"*) block_global_devbox "this edit of $file" ;;
+        esac
         exit 0
         ;;
 esac
@@ -53,30 +41,28 @@ cmd=$(field '.tool_input.command // empty')
 # Start of a command word: line start or a non-name character (so /opt/homebrew/bin/brew still matches).
 B='(^|[^[:alnum:]_.-])'
 END='([[:space:]]|$)'
+DEVBOX_CHANGE='(add|install|pull|rm|update)'
 
 block() {
-    echo "Blocked: $1 can install software globally. Add it to the project's devbox.json (devbox add <pkg>) or global devbox (devbox global add <pkg>), and ask the user before doing either." >&2
+    echo "Blocked: $1 can install software globally. Add it to the project's devbox.json (devbox add <pkg>), and ask the user before doing that; for a tool used across projects, ask the user to add it to global devbox." >&2
     exit 2
 }
 
-# Checks that need the pipe intact.
+# Checks that need the pipe intact, or a command substitution whole.
 if printf '%s' "$cmd" | grep --extended-regexp --quiet "${B}(curl|wget)[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z|fi)?sh${END}"; then
     block "piping a download into a shell"
 fi
 if printf '%s' "$cmd" | grep --extended-regexp --quiet "${B}(ba|z)?sh[[:space:]]+-c[[:space:]]+[\"']?\\\$\((curl|wget)"; then
     block "running a downloaded script"
 fi
+if printf '%s' "$cmd" | grep --extended-regexp --quiet "${B}devbox[[:space:]]+${DEVBOX_CHANGE}${END}.*(${GLOBAL_DEVBOX}|devbox[[:space:]]+global[[:space:]]+path)"; then
+    block_global_devbox "devbox pointed at global devbox's config"
+fi
 
 # A pip install is project-local when it targets a virtualenv or runs inside devbox.
 pip_is_local=false
 if printf '%s' "$cmd" | grep --extended-regexp --quiet '(devbox (run|shell)|\.venv/|venv/bin/|uv pip|poetry |pipenv )'; then
     pip_is_local=true
-fi
-
-# A shell edit of devbox.json counts when the command names a pinned setting or a Go release.
-mentions_pin=false
-if printf '%s' "$cmd" | grep --extended-regexp --quiet "${PIN_VAR}|go1\.[0-9]"; then
-    mentions_pin=true
 fi
 
 while IFS= read -r seg; do
@@ -104,14 +90,14 @@ while IFS= read -r seg; do
     matches "${B}gem[[:space:]]+install${END}" && block "gem install"
     matches "${B}composer[[:space:]]+global[[:space:]]+(require|install|update)${END}" && block "composer global"
 
-    matches "${B}(GOTOOLCHAIN|GOSUMDB|GONOSUMDB|GONOSUMCHECK|GOPRIVATE|GOINSECURE|GOFLAGS)=" && block_pin "setting a Go toolchain, checksum or flag variable"
-    if matches "${B}(unset|env[[:space:]].*(-u|--unset)|go[[:space:]]+env[[:space:]].*-[wu])${END}" && matches "$PIN_VAR"; then
-        block_pin "unsetting a Go toolchain, checksum or flag variable, or go env -w/-u of one,"
-    fi
-    matches "${B}go[[:space:]]+get[[:space:]](.*[[:space:]])?(toolchain|go)@" && block_pin "go get of a toolchain or go version"
-    if [ "$mentions_pin" = true ] \
-        && matches "(>[[:space:]]*[^[:space:]]*|${B}(tee|sponge|mv|cp)[[:space:]].*|${B}(sed|perl)[[:space:]](.*[[:space:]])?(-[[:alpha:]]*i|--in-place).*)devbox\.json"; then
-        block_pin "a shell edit of devbox.json"
+    matches "${B}devbox[[:space:]]+(.*[[:space:]])?global[[:space:]]+${DEVBOX_CHANGE}${END}" \
+        && block_global_devbox "devbox global"
+    matches "(>[[:space:]]*[^[:space:]]*|${B}(tee|sponge|mv|cp|rm)[[:space:]].*|${B}(sed|perl)[[:space:]](.*[[:space:]])?(-[[:alpha:]]*i|--in-place).*)${GLOBAL_DEVBOX}" \
+        && block_global_devbox "a shell edit of global devbox's config"
+
+    if matches "${B}go[[:space:]]+env[[:space:]](.*[[:space:]])?-[wu]${END}"; then
+        echo "Blocked: go env -w and go env -u change Go's settings for every project of this user. Set what a project needs in its own devbox.json env, or ask the user." >&2
+        exit 2
     fi
 done < <(printf '%s\n' "$cmd" | tr ';&|' '\n')
 

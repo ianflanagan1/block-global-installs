@@ -1,6 +1,6 @@
 # block-global-installs
 
-A Claude Code hook that stops Claude installing software globally on your machine, so tools go into [devbox](https://www.jetify.com/devbox) instead: a project's `devbox.json` (`devbox add`) or global devbox (`devbox global add`).
+A Claude Code hook that stops Claude changing the software or settings your whole machine or user account shares, so tools go into a project's [devbox](https://www.jetify.com/devbox) `devbox.json` (`devbox add`) instead. A project's own `devbox.json` is the project's business: Claude may change it, its packages and env (a Go toolchain pin among them) included.
 
 ## What it blocks
 
@@ -14,21 +14,26 @@ The `PreToolUse` hook (`scripts/block-global-installs.sh`) reads every Bash comm
 - a download piped into a shell (`curl … | sh`, `sh -c "$(curl …)"`)
 - any `sudo`
 
-The refusal tells Claude to use devbox and to ask you first. Project-local installs (`composer install`, `npm install` without `-g`) and read-only commands (`brew list`, `npm ls -g`) pass.
+The refusal tells Claude to use the project's devbox and to ask you first, and to ask you to add a tool used across projects to global devbox.
+
+Project-local installs (`devbox add`, `composer install`, `npm install` without `-g`) and read-only commands (`brew list`, `npm ls -g`) pass.
 
 It checks each part of a chained command (`cd x && brew install y`) and full paths (`/opt/homebrew/bin/brew`). It can't tell a quoted string from a command, so `git commit -m "drop brew install"` is refused too; commit with `-F` and a message file instead.
 
-### The Go toolchain pin
+### Global devbox
 
-Go projects pin an exact toolchain (`GOTOOLCHAIN=go1.27.4`, no `+auto`) in their `devbox.json` env, written by `go tool go-ianf-strict-baseline write` from the version the go-ianf-strict-baseline release approves. A toolchain Go fetches outside that pin is a tool from outside devbox too, so the hook also refuses:
+Global devbox is shared by every project and shell, so you change it yourself. The hook refuses:
 
-- a command that sets or unsets `GOTOOLCHAIN`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`, `GOPRIVATE`, `GOINSECURE` or `GOFLAGS` (`GOTOOLCHAIN=go1.28.0 go build`, `env GOTOOLCHAIN=auto go test`, `export GOFLAGS=…`, `unset GOTOOLCHAIN`, `env -u …`)
-- `go env -w` or `go env -u` of any of them
-- `go get toolchain@…` and `go get go@…`
-- a shell edit of `devbox.json` (`sed -i`, `perl -i`, a redirect, `tee`, `sponge`, `mv` or `cp` onto it) in a command that names one of them or a Go release (`go1.…`)
-- an Edit, MultiEdit or Write of a file named `devbox.json` that adds, changes or removes a line setting one of them (a Write is compared with the file on disk)
+- `devbox global add`, `rm`, `update`, `install` and `pull`
+- a `devbox add`, `rm`, `update`, `install` or `pull` pointed at global devbox's config (`--config ~/.local/share/devbox/global/default`, or `$(devbox global path)`)
+- a shell edit of a file under `…/devbox/global/` (`sed -i`, `perl -i`, a redirect, `tee`, `sponge`, `mv`, `cp` or `rm` onto it)
+- an Edit, MultiEdit or Write of a file under `…/devbox/global/`
 
-The refusal tells Claude to ask you. Reads (`go env GOTOOLCHAIN`, `grep GOTOOLCHAIN devbox.json`), ordinary `go` commands and edits of `devbox.json` that leave those lines alone pass. The hook is the early layer that stops Claude's mistakes, not the guarantee: go-ianf-strict-baseline's `verify`, run by each project's `check`, fails on any other pin and on `devbox.json` setting the checksum and flag variables.
+`devbox global list`, `path`, `shellenv` and `run`, and reading its files, pass. The shell-edit check can't tell a source from a target, so `cp` from a global devbox file is refused too.
+
+### Go settings
+
+`go env -w` and `go env -u` write Go's settings for every project of the user, so the hook refuses both, whatever the variable. The refusal tells Claude to set what a project needs in its own `devbox.json` env, or to ask you. Reading them (`go env GOTOOLCHAIN`) passes, and so does a change to a project's Go toolchain pin, which the project's own checks verify.
 
 It needs `jq`. Without it the hook lets every call through and reports an error on each one, so a missing `jq` is visible rather than silently unchecked.
 
@@ -36,7 +41,7 @@ It only limits Claude. Commands you run yourself are unaffected.
 
 ## Install
 
-Clone to `~/projects/claude/block-global-installs`, then add the hook to `~/.claude/settings.json`. It runs straight from the clone, so changes to it apply from the next command. Its matcher names Edit, Write and MultiEdit as well as Bash, so it sees edits of `devbox.json`:
+Clone to `~/projects/claude/block-global-installs`, then add the hook to `~/.claude/settings.json`. It runs straight from the clone, so changes to it apply from the next command. Its matcher names Edit, Write and MultiEdit as well as Bash, so it sees edits of global devbox's config:
 
 ```json
 "hooks": {
@@ -59,7 +64,7 @@ Pair it with a rule in `~/.claude/CLAUDE.md` saying what to do instead, so Claud
 ```markdown
 ## Installing software
 
-Never install software globally on this machine. When a tool is missing, prefer the project's devbox (`devbox add <pkg>`, then `devbox run -- …`), or global devbox (`devbox global add <pkg>`) for tools used across projects. Ask me before either.
+Never install software globally on this machine. When a tool is missing, add it to the project's devbox (`devbox add <pkg>`, then `devbox run -- …`), and ask me first. For a tool used across projects, ask me to add it to global devbox (`devbox global add <pkg>`); don't change global devbox yourself.
 ```
 
 ## Development

@@ -1,6 +1,6 @@
 # block-global-installs
 
-A Claude Code hook that refuses Bash commands and edits that would change the software or settings the whole machine or user account shares. It runs from this checkout in every session, through `~/.claude/settings.json`, so a broken commit here reaches every session at once.
+A Claude Code hook that refuses Bash commands and edits that would change the software or settings the whole machine or user account shares. It runs from the main worktree in every session, through `~/.claude/settings.json`, so a broken commit here reaches every session at once.
 
 ## Checks
 
